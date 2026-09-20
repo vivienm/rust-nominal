@@ -1,6 +1,10 @@
 use std::{
+    collections::{HashMap, hash_map::Entry},
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
 };
 
 /// Returns the common ancestor of two paths.
@@ -137,8 +141,26 @@ pub(crate) struct IdentifiedPath {
 }
 
 impl IdentifiedPath {
-    pub(crate) fn new(mut resolved: ResolvedPath) -> Result<Self, IdentificationError> {
-        match entry_key(resolved.as_path()) {
+    pub(crate) fn new(resolved: ResolvedPath) -> Result<Self, IdentificationError> {
+        let mut resolver = EntryResolver::default();
+        let path = Self::capture(resolved, &mut resolver)?;
+        resolver.validate();
+        match resolver.check(path.key()) {
+            Ok(()) => Ok(path),
+            Err(source) => Err(IdentificationError {
+                resolved: path.into_resolved(),
+                source,
+            }),
+        }
+    }
+
+    /// Capture an identity for batch inspection. The cache must validate all
+    /// registered stored names before exposing any of these paths to planning.
+    pub(crate) fn capture(
+        mut resolved: ResolvedPath,
+        resolver: &mut EntryResolver,
+    ) -> Result<Self, IdentificationError> {
+        match resolver.capture_key(resolved.as_path()) {
             Ok(key) => {
                 resolved.0.shrink_to_fit();
                 Ok(Self { resolved, key })
@@ -225,30 +247,203 @@ fn entry_anchor(path: &Path, metadata: &fs::Metadata) -> io::Result<Option<Entry
 /// Identify existing case aliases without opening files or following the final
 /// symlink. Missing suffixes retain their spelling under an existing anchor.
 pub(crate) fn entry_key(path: &Path) -> io::Result<EntryKey> {
-    // Suffix constraints affect execution, not the dependency graph.
-    let normalized: PathBuf = path.components().collect();
-    let mut current = normalized.as_path();
-    let mut suffix = Vec::new();
-    let anchor = loop {
-        match fs::symlink_metadata(current) {
-            Ok(metadata) => {
-                if let Some(anchor) = entry_anchor(current, &metadata)? {
-                    break anchor;
+    let mut resolver = EntryResolver::default();
+    let key = resolver.capture_key(path)?;
+    resolver.validate();
+    resolver.check(&key)?;
+    Ok(key)
+}
+
+/// Collect spelling-sensitive identities, then validate their names in one
+/// directory scan per parent identity. Ordinary entries never need a listing.
+#[derive(Default)]
+pub(crate) struct EntryResolver {
+    parents: HashMap<Rc<Path>, usize>,
+    directory_indices: HashMap<EntryAnchor, usize>,
+    // Keep scans in discovery order, close to the metadata access order.
+    directories: Vec<StoredNames>,
+}
+
+/// Avoid a separate hash table when just one name needs checking in a directory.
+enum RequestedNames {
+    One { name: OsString, found: bool },
+    Many(HashMap<OsString, bool>),
+}
+
+impl RequestedNames {
+    fn insert(&mut self, name: &OsStr) -> bool {
+        match self {
+            Self::One { name: first, .. } if first == name => false,
+            Self::One { name: first, found } => {
+                let first = (std::mem::take(first), *found);
+                *self = Self::Many(HashMap::from([first, (name.to_os_string(), false)]));
+                true
+            }
+            Self::Many(names) => {
+                if names.contains_key(name) {
+                    false
+                } else {
+                    names.insert(name.to_os_string(), false);
+                    true
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
         }
-        let name = current.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "path has no existing anchor")
-        })?;
-        suffix.push(name);
-        current = current.parent().expect("entry has a parent");
-    };
-    Ok(EntryKey {
-        anchor,
-        suffix: suffix.into_iter().rev().collect(),
-    })
+    }
+
+    fn found(&self, name: &OsStr) -> Option<bool> {
+        match self {
+            Self::One {
+                name: expected,
+                found,
+            } => (expected == name).then_some(*found),
+            Self::Many(names) => names.get(name).copied(),
+        }
+    }
+
+    fn mark_found(&mut self, name: &OsStr) -> bool {
+        let found = match self {
+            Self::One {
+                name: expected,
+                found,
+            } if expected == name => Some(found),
+            Self::One { .. } => None,
+            Self::Many(names) => names.get_mut(name),
+        };
+        found.is_some_and(|found| !std::mem::replace(found, true))
+    }
+}
+
+struct StoredNames {
+    parent: Rc<Path>,
+    anchor: EntryAnchor,
+    requested: RequestedNames,
+    remaining: usize,
+    error: Option<Arc<io::Error>>,
+}
+
+impl StoredNames {
+    fn scan(&mut self) -> io::Result<()> {
+        for entry in fs::read_dir(&self.parent)? {
+            if self.requested.mark_found(&entry?.file_name()) {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl EntryResolver {
+    fn register_stored_name(&mut self, path: &Path) -> io::Result<EntryAnchor> {
+        let parent = entry_parent(path);
+        let name = path.file_name().expect("stored entry has a name");
+        let index = match self.parents.get(parent) {
+            Some(&index) => index,
+            None => {
+                let metadata = fs::metadata(parent)?;
+                let anchor = entry_anchor(parent, &metadata)?.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "parent has no directory identity",
+                    )
+                })?;
+                let parent: Rc<Path> = Rc::from(parent);
+                let index = match self.directory_indices.entry(anchor.clone()) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => {
+                        let index = self.directories.len();
+                        self.directories.push(StoredNames {
+                            parent: Rc::clone(&parent),
+                            anchor,
+                            requested: RequestedNames::One {
+                                name: name.to_os_string(),
+                                found: false,
+                            },
+                            remaining: 1,
+                            error: None,
+                        });
+                        entry.insert(index);
+                        index
+                    }
+                };
+                self.parents.insert(parent, index);
+                index
+            }
+        };
+        let directory = &mut self.directories[index];
+        if directory.requested.insert(name) {
+            directory.remaining += 1;
+        }
+        Ok(directory.anchor.clone())
+    }
+
+    pub(crate) fn needs_validation(&self) -> bool {
+        !self.directories.is_empty()
+    }
+
+    pub(crate) fn validate(&mut self) {
+        for directory in &mut self.directories {
+            directory.error = directory.scan().err().map(Arc::new);
+        }
+    }
+
+    pub(crate) fn check(&self, key: &EntryKey) -> io::Result<()> {
+        if !key.suffix.as_os_str().is_empty()
+            && let Some(&index) = self.directory_indices.get(&key.anchor)
+            && let directory = &self.directories[index]
+            && let Some(found) = directory.requested.found(key.suffix.as_os_str())
+        {
+            if let Some(error) = &directory.error {
+                return Err(match error.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => io::Error::new(error.kind(), Arc::clone(error)),
+                });
+            }
+            if !found {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot identify this entry through an alias; use its stored filename",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_key(&mut self, path: &Path) -> io::Result<EntryKey> {
+        // Suffix constraints affect execution, not the dependency graph.
+        let normalized: PathBuf = path.components().collect();
+        let mut current = normalized.as_path();
+        let mut suffix = Vec::new();
+        let anchor = loop {
+            match fs::symlink_metadata(current) {
+                Ok(metadata) => {
+                    if let Some(anchor) = entry_anchor(current, &metadata)? {
+                        break anchor;
+                    }
+                    // Unix hard links and non-Unix symlinks need a parent + name
+                    // identity. A spelling alias would hide duplicates or chain
+                    // dependencies. Require an exact stored name rather than guess
+                    // using case folding or merge distinct entries by inode.
+                    let anchor = self.register_stored_name(current)?;
+                    suffix.push(current.file_name().expect("stored entry has a name"));
+                    break anchor;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            let name = current.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path has no existing anchor")
+            })?;
+            suffix.push(name);
+            current = current.parent().expect("entry has a parent");
+        };
+        Ok(EntryKey {
+            anchor,
+            suffix: suffix.into_iter().rev().collect(),
+        })
+    }
 }
 
 /// Whether a target is occupied by an entry other than the source entry.

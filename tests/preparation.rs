@@ -4,6 +4,56 @@ use std::{fs, path::PathBuf};
 
 use nominal::{FsError, PlanError, RejectionReason, Renamer};
 
+#[cfg(unix)]
+#[test]
+fn unreadable_hard_link_parent_rejects_its_batch_without_reusing_old_checks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = |name: &str| dir.path().join(name);
+    fs::create_dir(p("links")).unwrap();
+    fs::write(p("links/a"), "linked").unwrap();
+    fs::hard_link(p("links/a"), p("links/b")).unwrap();
+    fs::write(p("independent"), "independent").unwrap();
+    let pairs = [
+        (p("links/a"), p("a")),
+        (p("links/b"), p("b")),
+        (p("independent"), p("done")),
+    ];
+    // A successful preparation must not authorize a later one whose directory
+    // can no longer be read. Both names share the same failing directory scan.
+    assert_eq!(
+        Renamer::from_iter(pairs.clone())
+            .prepare()
+            .into_plan()
+            .unwrap()
+            .len(),
+        3
+    );
+    fs::set_permissions(p("links"), fs::Permissions::from_mode(0o300)).unwrap();
+    let unreadable = fs::read_dir(p("links")).is_err();
+    let report = Renamer::from_iter(pairs).prepare();
+    fs::set_permissions(p("links"), fs::Permissions::from_mode(0o700)).unwrap();
+    if !unreadable {
+        return; // Privileged test runners can bypass directory permissions.
+    }
+    let (plan, rejections) = report.into_parts();
+    assert_eq!(plan.len(), 1);
+    assert_eq!(rejections.iter().map(|r| r.renames.len()).sum::<usize>(), 2);
+    for rejection in &rejections {
+        assert!(matches!(
+            &rejection.reason,
+            RejectionReason::Plan(PlanError::ResolvePath { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+    plan.apply().unwrap();
+    assert_eq!(fs::read_to_string(p("done")).unwrap(), "independent");
+    for name in ["links/a", "links/b"] {
+        assert_eq!(fs::read_to_string(p(name)).unwrap(), "linked");
+    }
+}
+
 #[test]
 fn missing_sources_are_rejected_without_creating_destination_parents() {
     let dir = tempfile::tempdir().unwrap();

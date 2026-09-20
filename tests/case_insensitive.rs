@@ -50,6 +50,102 @@ fn case_alias_chains_vacate_targets_first() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn hard_link_alias_cannot_consume_another_renames_output() {
+    for reverse in [false, true] {
+        let Some(dir) = case_insensitive_dir() else {
+            return;
+        };
+        let p = |name: &str| dir.path().join(name);
+        for name in ["a", "b", "c"] {
+            fs::write(p(name), name).unwrap();
+        }
+        fs::hard_link(p("a"), p("other-link")).unwrap();
+        let mut pairs = [("a", "x"), ("b", "a"), ("A", "c"), ("c", "z")]
+            .map(|(source, target)| (p(source), p(target)));
+        if reverse {
+            pairs.reverse();
+        }
+        assert!(
+            Renamer::from_iter(pairs.clone())
+                .prepare()
+                .into_plan()
+                .is_err()
+        );
+        let (plan, rejections) = Renamer::from_iter(pairs).prepare().into_parts();
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0].renames.len(), 1);
+        assert_eq!(rejections[0].renames[0].source, p("A"));
+        assert!(matches!(
+            &rejections[0].reason,
+            nominal::RejectionReason::Plan(PlanError::ResolvePath { source, .. })
+                if source.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert_eq!(plan.len(), 3);
+        plan.apply().unwrap();
+        assert_eq!(fs::read_to_string(p("a")).unwrap(), "b");
+        assert_eq!(fs::read_to_string(p("x")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(p("z")).unwrap(), "c");
+        assert_eq!(fs::read_to_string(p("other-link")).unwrap(), "a");
+        assert!(!p("c").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_hard_link_alias_keeps_dependent_renames_blocked() {
+    let Some(dir) = case_insensitive_dir() else {
+        return;
+    };
+    let p = |name: &str| dir.path().join(name);
+    for name in ["a", "b"] {
+        fs::write(p(name), name).unwrap();
+    }
+    // Even with just one link in this directory, require the stored spelling.
+    fs::create_dir(p("links")).unwrap();
+    fs::hard_link(p("a"), p("links/other")).unwrap();
+    let (plan, rejections) = Renamer::from_iter([(p("A"), p("x")), (p("b"), p("a"))])
+        .prepare()
+        .into_parts();
+    assert!(plan.is_empty());
+    assert_eq!(rejections.iter().map(|r| r.renames.len()).sum::<usize>(), 2);
+    assert_eq!(fs::read_to_string(p("a")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(p("b")).unwrap(), "b");
+}
+
+#[cfg(unix)]
+#[test]
+fn batched_hard_link_checks_keep_exact_names_through_parent_aliases() {
+    for reverse in [false, true] {
+        let Some(dir) = case_insensitive_dir() else {
+            return;
+        };
+        let p = |name: &str| dir.path().join(name);
+        fs::create_dir(p("folder")).unwrap();
+        fs::write(p("folder/a"), "a").unwrap();
+        fs::hard_link(p("folder/a"), p("folder/b")).unwrap();
+        let mut pairs = [
+            (p("folder/a"), p("x")),
+            (p("FOLDER/b"), p("y")),
+            (p("FOLDER/A"), p("z")),
+        ];
+        if reverse {
+            pairs.reverse();
+        }
+        let (plan, rejections) = Renamer::from_iter(pairs).prepare().into_parts();
+        assert_eq!(rejections.len(), 1);
+        assert_eq!(rejections[0].renames.len(), 1);
+        assert_eq!(rejections[0].renames[0].source, p("FOLDER/A"));
+        assert_eq!(plan.len(), 2);
+        plan.apply().unwrap();
+        assert_eq!(fs::read_to_string(p("x")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(p("y")).unwrap(), "a");
+        assert!(!p("z").exists());
+        assert!(fs::read_dir(p("folder")).unwrap().next().is_none());
+    }
+}
+
 #[test]
 fn case_alias_conflicts_propagate() {
     let Some(dir) = case_insensitive_dir() else {

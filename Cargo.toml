@@ -12,6 +12,10 @@ publish = false
 name = "preparation"
 harness = false
 
+[[bench]]
+name = "hard_links"
+harness = false
+
 [features]
 ansi = ["dep:lscolors", "dep:nu-ansi-term"]
 confirm = ["dep:dialoguer"]

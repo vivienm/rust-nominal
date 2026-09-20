@@ -101,6 +101,9 @@ where
     ///
     /// Existing case aliases are identified from filesystem metadata, using
     /// the same conservative hard-link and symlink rules as [`Plan::reject_conflicts`].
+    /// Unix files with multiple hard links and non-Unix symlinks require their
+    /// exact stored filenames and readable parent directories. Their spelling
+    /// aliases are rejected because they cannot be identified unambiguously.
     /// Missing names are compared by spelling; case aliases between missing
     /// names can therefore collide only at execution time.
     ///
@@ -129,7 +132,11 @@ where
             renames.push(rename);
         }
 
-        let mut cache = cache.into_identification();
+        let mut cache = cache.into_identification(
+            renames
+                .iter()
+                .flat_map(|rename| [rename.source.as_ref(), rename.target.as_ref()]),
+        );
         let renames: Vec<_> = renames
             .into_iter()
             .map(|rename| Rename::new(cache.inspect(rename.source), cache.inspect(rename.target)))

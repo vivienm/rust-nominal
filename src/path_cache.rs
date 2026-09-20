@@ -12,8 +12,8 @@ use std::{
 use crate::{
     PlanError, Rename,
     fsutil::{
-        EntryKey, IdentificationError, IdentifiedPath, ResolvedPath, ends_with_entry_name,
-        entry_key, entry_parent, resolve_directory,
+        EntryKey, EntryResolver, IdentificationError, IdentifiedPath, ResolvedPath,
+        ends_with_entry_name, entry_key, entry_parent, resolve_directory,
     },
     plan::{PreparedPath, PreparedRename},
     preparation::Rejection,
@@ -141,14 +141,47 @@ impl ResolutionCache {
         self.parents[source_parent].key == self.parents[target_parent].key
     }
 
-    /// Consume resolution results before sharing entry identities.
-    /// Identification remains lazy so discarded no-ops need no entry metadata.
-    pub(crate) fn into_identification(self) -> IdentificationCache {
-        let identified = HashMap::with_capacity(self.entries.len());
-        IdentificationCache {
-            pending: self.entries,
-            identified,
+    /// Identify only retained endpoints, so discarded no-ops need no metadata.
+    /// Collect all spelling checks before scanning each affected directory once;
+    /// only validated identities may leave this phase.
+    pub(crate) fn into_identification<'a>(
+        self,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> IdentificationCache {
+        let mut identified: HashMap<OsString, Identification> =
+            HashMap::with_capacity(self.entries.len());
+        let mut pending = self.entries;
+        let mut resolver = EntryResolver::default();
+        for path in paths {
+            if identified.contains_key(path.as_os_str()) {
+                continue;
+            }
+            let (spelling, resolved) = pending
+                .remove_entry(path.as_os_str())
+                .unwrap_or_else(|| (path.as_os_str().to_os_string(), ResolvedPath::new(path)));
+            let result = resolved
+                .map_err(PathFailure::Resolve)
+                .and_then(|resolved| {
+                    IdentifiedPath::capture(resolved, &mut resolver).map_err(PathFailure::from)
+                })
+                .map(Rc::new)
+                .map_err(Arc::new);
+            identified.insert(spelling, result);
         }
+        if resolver.needs_validation() {
+            resolver.validate();
+            for result in identified.values_mut() {
+                if let Ok(path) = result
+                    && let Err(source) = resolver.check(path.key())
+                {
+                    *result = Err(Arc::new(PathFailure::Identify(IdentificationError {
+                        resolved: path.resolved().clone(),
+                        source,
+                    })));
+                }
+            }
+        }
+        IdentificationCache { identified }
     }
 }
 
@@ -156,7 +189,6 @@ type Identification = Result<Rc<IdentifiedPath>, Arc<PathFailure>>;
 
 /// Second phase: consume resolved paths and share only immutable results.
 pub(crate) struct IdentificationCache {
-    pending: HashMap<OsString, io::Result<ResolvedPath>>,
     identified: HashMap<OsString, Identification>,
 }
 
@@ -168,16 +200,13 @@ impl IdentificationCache {
         } else {
             // A cache miss is valid too: resolve the path before identifying it.
             // Correctness never depends on a previous lookup or registration.
-            let (spelling, resolved) = self
-                .pending
-                .remove_entry(path.as_os_str())
-                .unwrap_or_else(|| (path.as_os_str().to_os_string(), ResolvedPath::new(path)));
-            let identified = resolved
+            let identified = ResolvedPath::new(path)
                 .map_err(PathFailure::Resolve)
                 .and_then(|resolved| IdentifiedPath::new(resolved).map_err(PathFailure::from))
                 .map(Rc::new)
                 .map_err(Arc::new);
-            self.identified.insert(spelling, identified.clone());
+            self.identified
+                .insert(path.as_os_str().to_os_string(), identified.clone());
             identified
         };
         InspectedPath {

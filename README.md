@@ -82,6 +82,9 @@ consume the plan.
   parents are created during application; cross-filesystem copying is not supported.
 - Symlinks themselves can be renamed. Paths are unrestricted: directory
   confinement, when needed, is the caller's responsibility.
+- During preparation, Unix files with multiple hard links and non-Unix symlinks
+  require their exact stored filenames and readable parent directories. Spelling
+  aliases are rejected instead of guessing which directory entry they identify.
 - Missing names are compared by spelling. Case aliases between missing names
   may only be detected during application; existing targets remain protected.
 
@@ -140,5 +143,12 @@ reported bytes sum the requested sizes, including the full size of each
 reallocation; they are neither peak memory usage nor retained memory. Counting
 is disabled during timing. The allocator instrumentation belongs only to the
 benchmark binary and adds no library dependency.
+
+Run `cargo bench --bench hard_links --all-features` to measure preparation of
+1,000 and 10,000 multiply linked files with shared or dispersed parents, plus
+one source in a directory containing 100,000 unrelated entries. Sources use
+their stored names and all operations must be retained. This benchmark uses
+the same warm-up, seven samples and optional `NOMINAL_BENCH_ALLOCATIONS` counts;
+directory enumeration order can affect the early-stop case.
 
 [API documentation](https://vivienm.github.io/rust-nominal/docs/nominal/)
