@@ -1,6 +1,6 @@
 # Changes here will be overwritten by Copier. NEVER EDIT MANUALLY.
 
-_commit: 125e9e9
+_commit: a046b2f
 _src_path: https://github.com/vivienm/copier-rust
 copyright_holder: Vivien Maisonneuve
 copyright_year: 2024
@@ -9,9 +9,11 @@ github_pages: true
 github_repo: rust-nominal
 github_user: vivienm
 license: MIT
+nix_flake: false
 package_name: nominal
 project_description: A Rust library for batch file renaming.
 project_name: nominal
+project_slug: nominal
 project_type: library
 rust_toolchain: stable
 user_name: Vivien Maisonneuve

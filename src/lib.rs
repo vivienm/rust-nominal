@@ -1,4 +1,4 @@
-//! A Rust library for batch file renaming.
+//! A Rust library for batch file renaming\.
 //!
 //! [Repository]
 //!
